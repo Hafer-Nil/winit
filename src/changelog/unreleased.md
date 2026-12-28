@@ -107,6 +107,9 @@ changelog entry.
   the callback has been pending for a second on a window that had input, focus or a configure
   since, `RedrawRequested` goes ahead without it. A window that is hidden or suspended keeps
   waiting.
+- On macOS, `KeyEvent::text` of the Space key is the character the keyboard layout gives, e.g. a
+  zero-width non-joiner for Shift+Space on the Persian layout or a no-break space for Option+Space,
+  instead of always a space. The logical key stays `NamedKey::Space`.
 - On X11, a window created hidden, or hidden and shown again, gets its window level when it is shown.
   Window managers ignore a level requested while the window is hidden, so a window created hidden with
   `WindowLevel::AlwaysOnTop` stayed among the ordinary windows.
