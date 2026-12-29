@@ -9,16 +9,19 @@ use x11_dl::xlib_xcb::xcb_connection_t;
 #[cfg(wayland_platform)]
 use {memmap2::MmapOptions, std::os::unix::io::OwnedFd};
 
+use smol_str::SmolStr;
 use xkb::XKB_MOD_INVALID;
 use xkbcommon_dl::{
     self as xkb, xkb_keycode_t, xkb_keymap, xkb_keymap_compile_flags, xkb_keysym_t,
     xkb_layout_index_t, xkb_mod_index_t,
 };
 
-use crate::keyboard::{Key, KeyCode, KeyLocation, NamedKey, NativeKey, NativeKeyCode, PhysicalKey};
+use crate::keyboard::{
+    Key, KeyCode, KeyLocation, KeyboardLayout, NamedKey, NativeKey, NativeKeyCode, PhysicalKey,
+};
 #[cfg(x11_platform)]
 use crate::platform_impl::common::xkb::XKBXH;
-use crate::platform_impl::common::xkb::{XkbContext, XKBH};
+use crate::platform_impl::common::xkb::{XkbContext, XkbState, XKBH};
 
 /// Map the raw X11-style keycode to the `KeyCode` enum.
 ///
@@ -913,7 +916,7 @@ pub struct XkbKeymap {
     keymap: NonNull<xkb_keymap>,
     /// Whether each layout is Latin, by layout index.
     latin_layouts: Vec<bool>,
-    _mods_indices: ModsIndices,
+    mods_indices: ModsIndices,
     pub _core_keyboard_id: i32,
 }
 
@@ -969,7 +972,7 @@ impl XkbKeymap {
         let latin_layouts =
             (0..num_layouts).map(|layout| is_latin_layout(keymap, layout)).collect();
 
-        Self { keymap, latin_layouts, _mods_indices: mods_indices, _core_keyboard_id }
+        Self { keymap, latin_layouts, mods_indices, _core_keyboard_id }
     }
 
     /// Whether `layout` types Latin letters, such as US, AZERTY or Dvorak, rather than Cyrillic,
@@ -995,9 +998,30 @@ impl XkbKeymap {
         (!c.is_control()).then(|| c.to_ascii_lowercase())
     }
 
+    /// What the keys type on `layout`.
+    pub fn keyboard_layout(&self, layout: xkb_layout_index_t) -> Option<KeyboardLayout> {
+        // Which level Shift selects depends on the key, so this asks a state. It is a new one:
+        // the keyboard's own state has the modifiers that are held or locked now.
+        let mut state = XkbState::new(self)?;
+        let shift = self.mods_indices.shift.map_or(0, |shift| 1 << shift);
+
+        Some(KeyboardLayout::from_fn(|code, shifted| {
+            // The offset between evdev and XKB keycodes.
+            let keycode = physicalkey_to_scancode(PhysicalKey::Code(code))? + 8;
+            let mods = if shifted { shift } else { 0 };
+            state.update_modifiers(mods, 0, 0, 0, 0, layout);
+            let keysym = state.get_one_sym_raw(keycode);
+            if let Some(accent) = dead_key_accent(keysym) {
+                return Some(Key::Dead(accent));
+            }
+            let c = char::from_u32(unsafe { (XKBH.xkb_keysym_to_utf32)(keysym) })?;
+            (!c.is_control()).then(|| Key::Character(SmolStr::new(c.encode_utf8(&mut [0; 4]))))
+        }))
+    }
+
     #[cfg(x11_platform)]
     pub fn mods_indices(&self) -> ModsIndices {
-        self._mods_indices
+        self.mods_indices
     }
 
     pub fn first_keysym_by_level(
@@ -1028,6 +1052,44 @@ impl Deref for XkbKeymap {
     fn deref(&self) -> &Self::Target {
         &self.keymap
     }
+}
+
+/// The accent of the dead key `keysym`, as `Key::Dead` gives it when the key is pressed: what
+/// typing it twice produces. `Some(None)` for a dead key that has no accent of its own.
+///
+/// The compose table that decides this for a key press isn't there in every locale, so the
+/// accents are those of the `en_US.UTF-8` table, which UTF-8 locales share.
+pub fn dead_key_accent(keysym: xkb_keysym_t) -> Option<Option<char>> {
+    use xkbcommon_dl::keysyms;
+
+    let accent = match keysym {
+        keysyms::dead_grave => '`',
+        keysyms::dead_acute => '\u{b4}',
+        keysyms::dead_circumflex => '^',
+        keysyms::dead_tilde => '~',
+        keysyms::dead_macron => '\u{af}',
+        keysyms::dead_breve => '\u{2d8}',
+        keysyms::dead_abovedot => '\u{2d9}',
+        keysyms::dead_diaeresis => '\u{a8}',
+        keysyms::dead_abovering => '\u{b0}',
+        keysyms::dead_doubleacute => '\u{2dd}',
+        keysyms::dead_caron => '\u{2c7}',
+        keysyms::dead_cedilla => '\u{b8}',
+        keysyms::dead_ogonek => '\u{2db}',
+        keysyms::dead_iota => '\u{37a}',
+        keysyms::dead_belowdot => '\u{323}',
+        keysyms::dead_hook => '\u{309}',
+        keysyms::dead_horn => '\u{31b}',
+        keysyms::dead_stroke => '/',
+        keysyms::dead_belowcomma => ',',
+        keysyms::dead_currency => '\u{a4}',
+        keysyms::dead_greek => '\u{b5}',
+        keysyms::dead_hamza => '\u{621}',
+        // The rest of the dead keys, `dead_abovecomma` to `dead_longsolidusoverlay`.
+        _ if (0xfe50..=0xfe93).contains(&keysym) => return Some(None),
+        _ => return None,
+    };
+    Some(Some(accent))
 }
 
 /// Modifier index in the keymap.
@@ -1110,9 +1172,13 @@ fn mod_index_for_name(keymap: NonNull<xkb_keymap>, name: &[u8]) -> Option<xkb_mo
 
 #[cfg(test)]
 mod tests {
-    use std::ffi::CString;
+    use std::ffi::{CStr, CString};
 
     use super::*;
+    use crate::event::ElementState;
+    use crate::keyboard::WRITING_KEYS;
+    use crate::platform_impl::common::xkb::compose::XkbComposeTable;
+    use crate::platform_impl::common::xkb::KeyContext;
 
     const KEY_ESC: xkb_keycode_t = 9;
     const KEY_1: xkb_keycode_t = 10;
@@ -1141,6 +1207,62 @@ mod tests {
         };
         let keymap = NonNull::new(keymap).expect("the system's XKB data doesn't have the layout");
         Some(XkbKeymap::new_inner(keymap, 0))
+    }
+
+    /// The compose table that `dead_key_accent` follows, or `None` where it isn't installed.
+    fn compose_table() -> Option<XkbComposeTable> {
+        xkb::xkbcommon_option()?;
+        let locale = CStr::from_bytes_with_nul(b"en_US.UTF-8\0").unwrap();
+        XkbComposeTable::from_locale(&XkbContext::new().ok()?, locale)
+    }
+
+    #[test]
+    fn keyboard_layout_has_what_a_key_press_gives() {
+        let Some(compose) = compose_table() else { return };
+        for (layouts, variants) in
+            [("us,ru,fr,tr", ""), ("cz,gr,il,vn", ""), ("us,de,ca,br", "intl,neo,multix,")]
+        {
+            let Some(mut keymap) = keymap(layouts, variants) else { return };
+            let shift = 1 << keymap.mods_indices.shift.unwrap();
+            let mut state = XkbState::new(&keymap).unwrap();
+
+            for group in 0..4 {
+                let layout = keymap.keyboard_layout(group).unwrap();
+                for (code, shifted) in WRITING_KEYS.iter().flat_map(|c| [(*c, false), (*c, true)]) {
+                    state.update_modifiers(if shifted { shift } else { 0 }, 0, 0, 0, 0, group);
+                    let mut compose_states = [compose.new_state(), compose.new_state()];
+                    let [compose_state1, compose_state2] = &mut compose_states;
+                    let mut press = KeyContext {
+                        state: &mut state,
+                        keymap: &mut keymap,
+                        compose_state1: compose_state1.as_mut(),
+                        compose_state2: compose_state2.as_mut(),
+                        scratch_buffer: &mut Vec::new(),
+                    };
+                    let keycode = physicalkey_to_scancode(PhysicalKey::Code(code)).unwrap() + 8;
+                    let pressed = press.process_key_event(keycode, ElementState::Pressed, false);
+                    let typed = Some(pressed.logical_key)
+                        .filter(|key| matches!(key, Key::Character(_) | Key::Dead(_)));
+                    assert_eq!(
+                        layout.key(code, shifted),
+                        typed.as_ref(),
+                        "{layouts}({variants}), group {group}, {code:?}, shift: {shifted}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dead_key_accents_are_those_of_the_compose_table() {
+        let Some(compose) = compose_table() else { return };
+        for keysym in 0xfe50..=0xfe93 {
+            let mut state = compose.new_state().unwrap();
+            state.feed(keysym);
+            state.feed(keysym);
+            let accent = state.get_string(&mut Vec::new()).and_then(|text| text.chars().next());
+            assert_eq!(dead_key_accent(keysym), Some(accent), "{keysym:#x}");
+        }
     }
 
     #[test]

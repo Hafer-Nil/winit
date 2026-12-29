@@ -9,14 +9,14 @@ use smol_str::SmolStr;
 use std::os::unix::io::OwnedFd;
 use tracing::warn;
 use xkbcommon_dl::{
-    self as xkb, xkb_compose_status, xkb_context, xkb_context_flags, xkbcommon_compose_handle,
-    xkbcommon_handle, XkbCommon, XkbCommonCompose,
+    self as xkb, xkb_compose_status, xkb_context, xkb_context_flags, xkb_layout_index_t,
+    xkbcommon_compose_handle, xkbcommon_handle, XkbCommon, XkbCommonCompose,
 };
 #[cfg(x11_platform)]
 use {x11_dl::xlib_xcb::xcb_connection_t, xkbcommon_dl::x11::xkbcommon_x11_handle};
 
 use crate::event::{ElementState, KeyEvent};
-use crate::keyboard::{Key, KeyLocation};
+use crate::keyboard::{Key, KeyLocation, KeyboardLayout};
 use crate::platform_impl::KeyEventExtra;
 
 mod compose;
@@ -62,6 +62,11 @@ pub struct Context {
     _compose_table: Option<XkbComposeTable>,
     context: XkbContext,
     scratch_buffer: Vec<u8>,
+    /// The layout the user has switched to. The one in `state` also follows X11 key events, which
+    /// another client can send with a different layout.
+    pub active_layout: xkb_layout_index_t,
+    /// What the focused window was last told. Clear it when the focus changes.
+    pub reported_layout: Option<KeyboardLayout>,
 }
 
 impl Context {
@@ -92,6 +97,8 @@ impl Context {
             _compose_table: compose_table,
             context,
             scratch_buffer: Vec::with_capacity(8),
+            active_layout: 0,
+            reported_layout: None,
         })
     }
 
@@ -131,10 +138,11 @@ impl Context {
     #[cfg(wayland_platform)]
     pub fn set_keymap_from_fd(&mut self, fd: OwnedFd, size: usize) {
         let keymap = XkbKeymap::from_fd(&self.context, fd, size);
-        let state = keymap.as_ref().and_then(XkbState::new_wayland);
+        let state = keymap.as_ref().and_then(XkbState::new);
         if keymap.is_none() || state.is_none() {
             warn!("failed to update xkb keymap");
         }
+        self.active_layout = state.as_ref().map_or(0, XkbState::active_layout);
         self.state = state;
         self.keymap = keymap;
     }
@@ -146,8 +154,20 @@ impl Context {
         if keymap.is_none() || state.is_none() {
             warn!("failed to update xkb keymap");
         }
+        self.active_layout = state.as_ref().map_or(0, XkbState::active_layout);
         self.state = state;
         self.keymap = keymap;
+    }
+
+    /// What the keys type on the active layout, unless it equals `reported_layout`.
+    pub fn keyboard_layout_to_report(&mut self) -> Option<KeyboardLayout> {
+        let layout = self.keymap.as_ref()?.keyboard_layout(self.active_layout)?;
+        if self.reported_layout.as_ref() == Some(&layout) {
+            return None;
+        }
+
+        self.reported_layout = Some(layout.clone());
+        Some(layout)
     }
 
     /// Key builder context with the user provided xkb state.

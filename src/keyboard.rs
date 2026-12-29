@@ -1615,6 +1615,9 @@ impl Key {
 /// above them and the punctuation around both. Space, the numpad and keys such as
 /// <kbd>Enter</kbd> are left out.
 ///
+/// It is the layout's answer, not the keyboard's: a key can be in it that the user's keyboard
+/// doesn't have, such as [`KeyCode::IntlBackslash`].
+///
 /// Delivered with [`WindowEvent::KeyboardLayoutChanged`]. Cloning it is cheap.
 ///
 /// [`WindowEvent::KeyboardLayoutChanged`]: crate::event::WindowEvent::KeyboardLayoutChanged
@@ -1659,7 +1662,7 @@ impl KeyboardLayout {
 }
 
 /// The keys a [`KeyboardLayout`] describes.
-const WRITING_KEYS: [KeyCode; 50] = [
+pub(crate) const WRITING_KEYS: [KeyCode; 50] = [
     KeyCode::Backquote,
     KeyCode::Digit1,
     KeyCode::Digit2,
