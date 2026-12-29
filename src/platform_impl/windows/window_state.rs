@@ -39,8 +39,8 @@ pub(crate) struct WindowState {
     pub scale_factor: f64,
 
     pub modifiers_state: ModifiersState,
-    /// The layout the window was last told.
-    pub keyboard_layout: Option<KeyboardLayout>,
+    /// The keyboard layout the window was last told since it got the focus.
+    pub reported_layout: Option<KeyboardLayout>,
     pub fullscreen: Option<Fullscreen>,
     pub current_theme: Theme,
     pub preferred_theme: Option<Theme>,
@@ -168,7 +168,7 @@ impl WindowState {
             scale_factor,
 
             modifiers_state: ModifiersState::default(),
-            keyboard_layout: None,
+            reported_layout: None,
             fullscreen: None,
             current_theme,
             preferred_theme,

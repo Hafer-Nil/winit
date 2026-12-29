@@ -1060,16 +1060,15 @@ fn update_modifiers(window: HWND, userdata: &WindowData) {
     }
 }
 
-/// Tell the window the active keyboard layout, if it changed or with `force`, which should be
-/// passed when the window gets the focus.
-fn update_keyboard_layout(window: HWND, userdata: &WindowData, force: bool) {
+/// Tell the window the active keyboard layout, if it wasn't told yet.
+fn update_keyboard_layout(window: HWND, userdata: &WindowData) {
     use crate::event::WindowEvent::KeyboardLayoutChanged;
 
     let layout = LAYOUT_CACHE.lock().unwrap().get_current_layout().1.keyboard_layout();
 
     let mut window_state = userdata.window_state_lock();
-    if force || window_state.keyboard_layout.as_ref() != Some(&layout) {
-        window_state.keyboard_layout = Some(layout.clone());
+    if window_state.reported_layout.as_ref() != Some(&layout) {
+        window_state.reported_layout = Some(layout.clone());
 
         // Drop lock
         drop(window_state);
@@ -1091,7 +1090,8 @@ unsafe fn gain_active_focus(window: HWND, userdata: &WindowData) {
         event: Focused(true),
     });
 
-    update_keyboard_layout(window, userdata, true);
+    userdata.window_state_lock().reported_layout = None;
+    update_keyboard_layout(window, userdata);
 }
 
 /// Reports that no modifier is held. The keyboard builder has already sent the releases of the
@@ -2536,7 +2536,7 @@ unsafe fn public_window_callback_inner(
             } else if msg == KEYBOARD_LAYOUT_CHANGED_MSG_ID.get() {
                 // A window without the focus is told the layout when it gets the focus.
                 if userdata.window_state_lock().has_active_focus() {
-                    update_keyboard_layout(window, userdata, false);
+                    update_keyboard_layout(window, userdata);
                 }
                 result = ProcResult::Value(0);
             } else if msg == SET_RETAIN_STATE_ON_SIZE_MSG_ID.get() {
