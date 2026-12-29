@@ -19,15 +19,16 @@ use objc2_app_kit::{
     NSWindowSharingType, NSWindowStyleMask, NSWindowTabbingMode, NSWindowTitleVisibility,
 };
 use objc2_foundation::{
-    ns_string, CGFloat, MainThreadMarker, NSArray, NSCopying, NSDictionary, NSKeyValueChangeKey,
-    NSKeyValueChangeNewKey, NSKeyValueChangeOldKey, NSKeyValueObservingOptions, NSObject,
-    NSObjectNSDelayedPerforming, NSObjectNSKeyValueObserverRegistration, NSObjectProtocol, NSPoint,
-    NSRect, NSSize, NSString,
+    ns_string, CGFloat, MainThreadMarker, NSArray, NSCopying, NSDictionary,
+    NSDistributedNotificationCenter, NSKeyValueChangeKey, NSKeyValueChangeNewKey,
+    NSKeyValueChangeOldKey, NSKeyValueObservingOptions, NSObject, NSObjectNSDelayedPerforming,
+    NSObjectNSKeyValueObserverRegistration, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
 };
 use tracing::{trace, warn};
 
 use super::app_state::ApplicationDelegate;
 use super::cursor::cursor_from_icon;
+use super::event::keyboard_layout;
 use super::monitor::{self, flip_window_screen_coordinates, get_display_id};
 use super::observer::RunLoop;
 use super::view::WinitView;
@@ -36,6 +37,7 @@ use super::{ffi, Fullscreen, MonitorHandle, OsError, WindowId};
 use crate::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize, Position, Size};
 use crate::error::{ExternalError, NotSupportedError, OsError as RootOsError};
 use crate::event::{InnerSizeWriter, WindowEvent};
+use crate::keyboard::KeyboardLayout;
 use crate::platform::macos::{ImeDeleteSurrounding, OptionAsAlt, WindowExtMacOS};
 use crate::window::{
     Cursor, CursorGrabMode, Icon, ImePurpose, ResizeDirection, Theme, UserAttentionType,
@@ -415,6 +417,8 @@ pub(crate) struct State {
     is_simple_fullscreen: Cell<bool>,
     saved_style: Cell<Option<NSWindowStyleMask>>,
     is_borderless_game: Cell<bool>,
+    /// The layout the window was last told.
+    keyboard_layout: RefCell<Option<KeyboardLayout>>,
 }
 
 declare_class!(
@@ -522,6 +526,16 @@ declare_class!(
             // TODO: center the cursor if the window had mouse grab when it
             // lost focus
             self.queue_event(WindowEvent::Focused(true));
+            self.report_keyboard_layout(true);
+        }
+
+        #[method(selectedKeyboardInputSourceChanged:)]
+        fn selected_keyboard_input_source_changed(&self, _: Option<&AnyObject>) {
+            trace_scope!("selectedKeyboardInputSourceChanged:");
+            // Another window is told the layout when it gets the focus.
+            if self.window().isKeyWindow() {
+                self.report_keyboard_layout(false);
+            }
         }
 
         #[method(windowDidResignKey:)]
@@ -1145,6 +1159,7 @@ impl WindowDelegate {
             is_simple_fullscreen: Cell::new(false),
             saved_style: Cell::new(None),
             is_borderless_game: Cell::new(attrs.platform_specific.borderless_game),
+            keyboard_layout: RefCell::new(None),
         });
         let delegate: Retained<WindowDelegate> = unsafe { msg_send_id![super(delegate), init] };
 
@@ -1155,6 +1170,20 @@ impl WindowDelegate {
             });
         }
         window.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+
+        // Listen for changes of the keyboard layout. The notification center drops the observer
+        // when it is deallocated.
+        //
+        // SAFETY: `CFString` is toll-free bridged to `NSString`.
+        unsafe {
+            let name = &*ffi::kTISNotifySelectedKeyboardInputSourceChanged.cast::<NSString>();
+            NSDistributedNotificationCenter::defaultCenter().addObserver_selector_name_object(
+                &delegate,
+                sel!(selectedKeyboardInputSourceChanged:),
+                Some(name),
+                None,
+            );
+        }
 
         // Listen for theme change event.
         //
@@ -1233,6 +1262,16 @@ impl WindowDelegate {
 
     pub(crate) fn queue_event(&self, event: WindowEvent) {
         self.ivars().app_delegate.maybe_queue_window_event(self.window().id(), event);
+    }
+
+    /// Tell the window the current keyboard layout, if it changed or with `force`, which should be
+    /// passed when the window gets the focus.
+    fn report_keyboard_layout(&self, force: bool) {
+        let Some(layout) = keyboard_layout() else { return };
+        let previous = self.ivars().keyboard_layout.replace(Some(layout.clone()));
+        if force || previous.as_ref() != Some(&layout) {
+            self.queue_event(WindowEvent::KeyboardLayoutChanged(layout));
+        }
     }
 
     fn handle_scale_factor_changed(&self, scale_factor: CGFloat) {
