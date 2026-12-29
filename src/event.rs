@@ -225,11 +225,15 @@ pub enum WindowEvent {
     ///
     /// Sent after `Focused(true)`, and while the window is focused each time the keys come to type
     /// something else, for example because the user switched to another layout. No key has to be
-    /// pressed for it.
+    /// pressed for it. The layout has no keys when the system's one can't be read.
     ///
     /// ## Platform-specific
     ///
+    /// - **macOS:** Typing on another keyboard of a different shape (ANSI, ISO) doesn't send it. Until
+    ///   the next event, [`KeyCode::Backquote`] can have the character of the other shape.
     /// - **iOS / Android / Web / Orbital:** Unsupported.
+    ///
+    /// [`KeyCode::Backquote`]: crate::keyboard::KeyCode::Backquote
     KeyboardLayoutChanged(KeyboardLayout),
 
     /// An event from an input method.
