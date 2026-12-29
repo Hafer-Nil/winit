@@ -1356,7 +1356,7 @@ impl EventProcessor {
         );
 
         self.update_mods_from_query(window_id, &mut callback);
-        self.xkb_context.reported_layout = None;
+        self.xkb_context.focus_changed();
         self.send_keyboard_layout(window_id, &mut callback);
 
         // The deviceid for this event is for a keyboard instead of a pointer,
@@ -1666,7 +1666,7 @@ impl EventProcessor {
                 // Set the timestamp.
                 wt.xconn.set_timestamp(xev.time as xproto::Timestamp);
 
-                self.xkb_context.active_layout = xev.group as u32;
+                self.xkb_context.set_active_layout(xev.group as u32);
                 if let Some(state) = self.xkb_context.state_mut() {
                     state.update_modifiers(
                         xev.base_mods,

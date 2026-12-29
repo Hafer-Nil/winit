@@ -54,6 +54,7 @@ impl XkbState {
 
     /// The layout the user has switched to. A key that has fewer layouts uses another one, see
     /// [`Self::layout`].
+    #[cfg(x11_platform)]
     pub fn active_layout(&self) -> xkb_layout_index_t {
         unsafe {
             (XKBH.xkb_state_serialize_layout)(

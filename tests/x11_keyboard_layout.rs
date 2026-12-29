@@ -1,6 +1,7 @@
 //! The focused window is told the keyboard layout, without a key press.
 //!
-//! It needs an X server of its own, because it changes the keyboard layout, and `setxkbmap`:
+//! It needs `setxkbmap` and an X server, best one of its own because it changes the keyboard layout
+//! while it runs:
 //! `xvfb-run -a cargo test --test x11_keyboard_layout -- --ignored`.
 #![cfg(x11_platform)]
 
@@ -127,19 +128,45 @@ impl Fixture {
     }
 }
 
-fn setxkbmap(layouts: &str) {
-    let status = Command::new("setxkbmap").args(["-layout", layouts]).status();
-    assert!(status.expect("setxkbmap isn't installed").success());
+fn setxkbmap(args: &[&str]) -> String {
+    let output = Command::new("setxkbmap").args(args).output().expect("setxkbmap isn't installed");
+    assert!(output.status.success());
+    String::from_utf8(output.stdout).unwrap()
+}
+
+/// Puts the X server's layouts back when the test ends.
+struct RestoreLayouts {
+    layouts: String,
+    variants: String,
+}
+
+impl RestoreLayouts {
+    fn new() -> Self {
+        let query = setxkbmap(&["-query"]);
+        let value = |name: &str| {
+            let value = query.lines().find_map(|line| line.strip_prefix(name));
+            value.unwrap_or_default().trim().to_owned()
+        };
+        Self { layouts: value("layout:"), variants: value("variant:") }
+    }
+}
+
+impl Drop for RestoreLayouts {
+    fn drop(&mut self) {
+        let args = ["-layout", &self.layouts, "-variant", &self.variants];
+        let _ = Command::new("setxkbmap").args(args).status();
+    }
 }
 
 #[test]
-#[ignore = "needs an X server of its own"]
+#[ignore = "needs an X server"]
 fn the_focused_window_is_told_the_layout() {
     let layout = |text: &str| Seen::Layout(text.into());
 
     // Without a connection, the server would forget the layouts when `setxkbmap` exits.
     let (connection, _) = RustConnection::connect(None).unwrap();
-    setxkbmap("us,de,ru");
+    let _restore = RestoreLayouts::new();
+    setxkbmap(&["-layout", "us,de,ru", "-variant", ""]);
     connection.xkb_use_extension(1, 0).unwrap().reply().unwrap();
     let event_loop = EventLoop::builder().with_x11().with_any_thread(true).build().unwrap();
     let mut test = Fixture { event_loop, app: App::default(), connection };
@@ -170,6 +197,6 @@ fn the_focused_window_is_told_the_layout() {
     test.focus(windows[1]);
     test.expect(1, &[Seen::Focused, layout(";")], "a switch without the focus");
 
-    setxkbmap("fr");
+    setxkbmap(&["-layout", "fr"]);
     test.expect(1, &[layout("m")], "other layouts");
 }

@@ -98,6 +98,26 @@ impl XkbComposeState {
         }
     }
 
+    /// The character that pressing the dead key `keysym` twice gives, which is its non-combining
+    /// variant. `Some(None)` when there is none, and `None` when the key isn't a dead one.
+    pub fn dead_key_accent(
+        &mut self,
+        keysym: xkb_keysym_t,
+        scratch_buffer: &mut Vec<u8>,
+    ) -> Option<Option<char>> {
+        self.reset();
+        if !matches!(
+            self.feed(keysym),
+            ComposeStatus::Accepted(xkb_compose_status::XKB_COMPOSE_COMPOSING)
+        ) {
+            return None;
+        }
+        self.feed(keysym);
+        // Extracting only a single `char` here *should* be fine, assuming that no
+        // dead key's non-combining variant ever occupies more than one `char`.
+        Some(self.get_string(scratch_buffer).and_then(|s| s.chars().next()))
+    }
+
     #[inline]
     pub fn reset(&mut self) {
         unsafe {

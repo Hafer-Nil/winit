@@ -64,9 +64,11 @@ pub struct Context {
     scratch_buffer: Vec<u8>,
     /// The layout the user has switched to. The one in `state` also follows X11 key events, which
     /// another client can send with a different layout.
-    pub active_layout: xkb_layout_index_t,
-    /// What the focused window was last told. Clear it when the focus changes.
-    pub reported_layout: Option<KeyboardLayout>,
+    active_layout: xkb_layout_index_t,
+    /// What the focused window was last told, or `None` when it wasn't told yet.
+    reported_layout: Option<KeyboardLayout>,
+    /// Whether the keymap or the active layout changed since `reported_layout` was read.
+    layout_changed: bool,
 }
 
 impl Context {
@@ -99,6 +101,7 @@ impl Context {
             scratch_buffer: Vec::with_capacity(8),
             active_layout: 0,
             reported_layout: None,
+            layout_changed: false,
         })
     }
 
@@ -142,7 +145,8 @@ impl Context {
         if keymap.is_none() || state.is_none() {
             warn!("failed to update xkb keymap");
         }
-        self.active_layout = state.as_ref().map_or(0, XkbState::active_layout);
+        // The active layout stays until the compositor sends the next one with `Modifiers`.
+        self.layout_changed = true;
         self.state = state;
         self.keymap = keymap;
     }
@@ -155,13 +159,37 @@ impl Context {
             warn!("failed to update xkb keymap");
         }
         self.active_layout = state.as_ref().map_or(0, XkbState::active_layout);
+        self.layout_changed = true;
         self.state = state;
         self.keymap = keymap;
     }
 
-    /// What the keys type on the active layout, unless it equals `reported_layout`.
+    /// Set the layout that the X server or the compositor says is active.
+    pub fn set_active_layout(&mut self, layout: xkb_layout_index_t) {
+        self.layout_changed |= self.active_layout != layout;
+        self.active_layout = layout;
+    }
+
+    /// The newly focused window has to be told the keyboard layout.
+    pub fn focus_changed(&mut self) {
+        self.reported_layout = None;
+    }
+
+    /// What the keys type on the active layout, if the focused window wasn't told yet. Empty when
+    /// the keymap couldn't be read, so that the window doesn't keep an outdated layout.
     pub fn keyboard_layout_to_report(&mut self) -> Option<KeyboardLayout> {
-        let layout = self.keymap.as_ref()?.keyboard_layout(self.active_layout)?;
+        // Modifiers change often, the layout doesn't.
+        if self.reported_layout.is_some() && !self.layout_changed {
+            return None;
+        }
+        self.layout_changed = false;
+
+        let compose_state = self.compose_state2.as_mut();
+        let layout = self
+            .keymap
+            .as_ref()
+            .and_then(|keymap| keymap.keyboard_layout(self.active_layout, compose_state))
+            .unwrap_or_else(|| KeyboardLayout::from_fn(|_, _| None));
         if self.reported_layout.as_ref() == Some(&layout) {
             return None;
         }
@@ -294,22 +322,11 @@ impl<'a, 'b> KeyEventResults<'a, 'b> {
         };
 
         if let ComposeStatus::Accepted(xkb_compose_status::XKB_COMPOSE_COMPOSING) = self.compose {
+            // This function only concerns itself with a single keypress, so the second press of
+            // the dead key is simulated on another compose state.
             let compose_state = self.context.compose_state2.as_mut().unwrap();
-            // When pressing a dead key twice, the non-combining variant of that character will
-            // be produced. Since this function only concerns itself with a single keypress, we
-            // simulate this double press here by feeding the keysym to the compose state
-            // twice.
-
-            compose_state.feed(self.keysym);
-            if matches!(compose_state.feed(self.keysym), ComposeStatus::Accepted(_)) {
-                // Extracting only a single `char` here *should* be fine, assuming that no
-                // dead key's non-combining variant ever occupies more than one `char`.
-                let text = compose_state.get_string(self.context.scratch_buffer);
-                let key = Key::Dead(text.and_then(|s| s.chars().next()));
-                (key, location)
-            } else {
-                (key, location)
-            }
+            let accent = compose_state.dead_key_accent(self.keysym, self.context.scratch_buffer);
+            (accent.map_or(key, Key::Dead), location)
         } else {
             let key = self
                 .composed_text()
