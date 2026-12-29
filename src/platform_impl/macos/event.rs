@@ -35,12 +35,15 @@ fn translate_key(scancode: u16, modifiers: u32) -> Key {
         .unwrap_or(Key::Unidentified(NativeKey::MacOS(scancode)))
 }
 
-/// What the keys type on the current layout.
-pub fn keyboard_layout() -> Option<KeyboardLayout> {
-    let layout = CurrentLayout::get()?;
+/// What the keys type on the current layout. Empty when the layout can't be read, so that the
+/// window doesn't keep an outdated one.
+pub fn keyboard_layout() -> KeyboardLayout {
+    let Some(layout) = CurrentLayout::get() else {
+        return KeyboardLayout::from_fn(|_, _| None);
+    };
     let is_iso = unsafe { ffi::KBGetLayoutType(layout.keyboard_type.into()) } == ffi::kKeyboardISO;
 
-    Some(KeyboardLayout::from_fn(|code, shift| {
+    KeyboardLayout::from_fn(|code, shift| {
         let scancode = match code {
             // On ISO keyboards, 0x32 is the key next to the left Shift, and the one next to 1 is
             // 0x0a. `scancode_to_physicalkey` gives `Backquote` for both.
@@ -54,38 +57,44 @@ pub fn keyboard_layout() -> Option<KeyboardLayout> {
         } else {
             Some(Key::Character(text))
         }
-    }))
+    })
+}
+
+/// An input source this code owns.
+struct InputSource(ffi::TISInputSourceRef);
+
+impl Drop for InputSource {
+    fn drop(&mut self) {
+        unsafe { CFRelease(self.0 as *mut c_void) };
+    }
 }
 
 /// The keyboard layout that is selected now, and the type of the keyboard used last.
 struct CurrentLayout {
-    input_source: ffi::TISInputSourceRef,
-    /// Owned by `input_source`.
+    /// Owned by `_input_source`.
     layout: *const ffi::UCKeyboardLayout,
+    _input_source: InputSource,
     keyboard_type: u8,
 }
 
 impl CurrentLayout {
     fn get() -> Option<Self> {
-        let input_source;
-        let layout;
-        unsafe {
-            input_source = ffi::TISCopyCurrentKeyboardLayoutInputSource();
-            if input_source.is_null() {
-                tracing::error!("`TISCopyCurrentKeyboardLayoutInputSource` returned null ptr");
-                return None;
-            }
-            let layout_data =
-                ffi::TISGetInputSourceProperty(input_source, ffi::kTISPropertyUnicodeKeyLayoutData);
-            if layout_data.is_null() {
-                CFRelease(input_source as *mut c_void);
-                tracing::error!("`TISGetInputSourceProperty` returned null ptr");
-                return None;
-            }
-            layout = CFDataGetBytePtr(layout_data as CFDataRef) as *const ffi::UCKeyboardLayout;
+        let input_source = unsafe { ffi::TISCopyCurrentKeyboardLayoutInputSource() };
+        if input_source.is_null() {
+            tracing::error!("`TISCopyCurrentKeyboardLayoutInputSource` returned null ptr");
+            return None;
         }
+        let input_source = InputSource(input_source);
+        let layout_data = unsafe {
+            ffi::TISGetInputSourceProperty(input_source.0, ffi::kTISPropertyUnicodeKeyLayoutData)
+        };
+        if layout_data.is_null() {
+            tracing::error!("`TISGetInputSourceProperty` returned null ptr");
+            return None;
+        }
+        let layout = unsafe { CFDataGetBytePtr(layout_data as CFDataRef) };
         let keyboard_type = run_on_main(|_mtm| unsafe { ffi::LMGetKbdType() });
-        Some(Self { input_source, layout, keyboard_type })
+        Some(Self { layout: layout.cast(), _input_source: input_source, keyboard_type })
     }
 
     /// The text of the key with `UCKeyTranslate`'s `modifiers`; of a dead key, its accent.
@@ -142,12 +151,6 @@ impl CurrentLayout {
             return None;
         }
         Some((String::from_utf16_lossy(&string[0..result_len as usize]), dead_keys))
-    }
-}
-
-impl Drop for CurrentLayout {
-    fn drop(&mut self) {
-        unsafe { CFRelease(self.input_source as *mut c_void) };
     }
 }
 
