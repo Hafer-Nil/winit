@@ -48,7 +48,7 @@ use web_time::Instant;
 use crate::dpi::{PhysicalPosition, PhysicalSize};
 use crate::error::ExternalError;
 use crate::event_loop::AsyncRequestSerial;
-use crate::keyboard::{self, ModifiersKeyState, ModifiersKeys, ModifiersState};
+use crate::keyboard::{self, KeyboardLayout, ModifiersKeyState, ModifiersKeys, ModifiersState};
 use crate::platform_impl;
 #[cfg(doc)]
 use crate::window::Window;
@@ -220,6 +220,17 @@ pub enum WindowEvent {
 
     /// The keyboard modifiers have changed.
     ModifiersChanged(Modifiers),
+
+    /// The window has the keyboard with this layout.
+    ///
+    /// Sent after `Focused(true)`, and while the window is focused each time the keys come to type
+    /// something else, for example because the user switched to another layout. No key has to be
+    /// pressed for it.
+    ///
+    /// ## Platform-specific
+    ///
+    /// - **iOS / Android / Web / Orbital:** Unsupported.
+    KeyboardLayoutChanged(KeyboardLayout),
 
     /// An event from an input method.
     ///
@@ -1059,6 +1070,9 @@ mod tests {
                 with_window_event(Ime(Enabled));
                 with_window_event(CursorMoved { device_id: did, position: (0, 0).into() });
                 with_window_event(ModifiersChanged(event::Modifiers::default()));
+                with_window_event(KeyboardLayoutChanged(event::KeyboardLayout::from_fn(|_, _| {
+                    None
+                })));
                 with_window_event(CursorEntered { device_id: did });
                 with_window_event(CursorLeft { device_id: did });
                 with_window_event(MouseWheel {
